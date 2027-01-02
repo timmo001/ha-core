@@ -1,5 +1,7 @@
 """The Honeywell Lyric integration."""
 
+from typing import TYPE_CHECKING
+
 from aiolyric import Lyric
 
 from homeassistant.config_entries import ConfigEntryState
@@ -13,16 +15,14 @@ from homeassistant.helpers import (
 )
 from homeassistant.helpers.typing import ConfigType
 
-from .api import (
-    ConfigEntryLyricClient,
-    LyricLocalOAuth2Implementation,
-    OAuth2SessionLyric,
-    get_account_id,
-)
+from .api import ConfigEntryLyricClient, OAuth2SessionLyric, get_account_id
 from .const import DOMAIN
 from .coordinator import LyricConfigEntry, LyricDataUpdateCoordinator
 from .entity import create_thermostat_device_info
 from .services import async_setup_services
+
+if TYPE_CHECKING:
+    from .api import LyricLocalOAuth2Implementation
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
@@ -49,8 +49,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: LyricConfigEntry) -> Non
             hass, entry
         )
     )
-    if not isinstance(implementation, LyricLocalOAuth2Implementation):
-        raise TypeError("Unexpected auth implementation; can't find oauth client id")
+    if TYPE_CHECKING:
+        assert isinstance(implementation, LyricLocalOAuth2Implementation)
 
     session = aiohttp_client.async_get_clientsession(hass)
     oauth_session = OAuth2SessionLyric(hass, entry, implementation)
