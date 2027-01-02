@@ -1,5 +1,6 @@
 """Tests for the Honeywell Lyric integration."""
 
+import asyncio
 from collections.abc import Generator
 from datetime import timedelta
 from http import HTTPStatus
@@ -28,6 +29,7 @@ from homeassistant.components.lyric.const import DOMAIN, OAUTH2_TOKEN
 from homeassistant.config_entries import SOURCE_REAUTH, ConfigEntryState
 from homeassistant.const import STATE_UNAVAILABLE, Platform
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import OAuth2TokenRequestConnectionError
 from homeassistant.helpers import device_registry as dr, entity_registry as er
 from homeassistant.helpers.config_entry_oauth2_flow import (
     ImplementationUnavailableError,
@@ -280,6 +282,105 @@ async def test_update_token_refresh_error(
     assert hass.states.get(LCC_ENTITY_ID).state == STATE_UNAVAILABLE
     flows = hass.config_entries.flow.async_progress()
     assert [flow["context"]["source"] for flow in flows] == expected_flow_sources
+
+
+@pytest.mark.usefixtures("setup_credentials")
+async def test_force_refresh_token_updates_entry(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    mock_lyric_thermostats: MagicMock,
+    aioclient_mock: AiohttpClientMocker,
+) -> None:
+    """A forced refresh after a 401 should store the new token and succeed."""
+    mock_lyric_thermostats.get_locations.side_effect = [
+        LyricAuthenticationException({"request": {}, "response": {}, "status": 401}),
+        None,
+    ]
+    aioclient_mock.post(
+        OAUTH2_TOKEN,
+        json={
+            "access_token": "refreshed-access-token",
+            "refresh_token": "refreshed-refresh-token",
+            "expires_in": 3600,
+            "token_type": "Bearer",
+        },
+    )
+
+    await setup_integration(hass, mock_config_entry)
+
+    assert aioclient_mock.call_count == 1
+    assert mock_config_entry.state is ConfigEntryState.LOADED
+    assert mock_config_entry.data["token"]["access_token"] == "refreshed-access-token"
+
+
+@pytest.mark.usefixtures("setup_credentials", "mock_lyric_thermostats")
+async def test_force_refresh_token_serializes_concurrent_calls(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+) -> None:
+    """Concurrent forced refreshes should share the token lock and refresh once."""
+    await setup_integration(hass, mock_config_entry)
+    oauth_session = mock_config_entry.runtime_data.oauth_session
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_refresh(token: dict[str, Any]) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {
+            **token,
+            "access_token": "refreshed-access-token",
+            "expires_at": token["expires_at"] + 3600,
+        }
+
+    with patch.object(
+        oauth_session.implementation,
+        "async_refresh_token",
+        side_effect=slow_refresh,
+    ) as mock_refresh:
+        first = asyncio.create_task(oauth_session.force_refresh_token())
+        await started.wait()
+        second = asyncio.create_task(oauth_session.force_refresh_token())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.gather(first, second)
+
+    mock_refresh.assert_awaited_once()
+    assert mock_config_entry.data["token"]["access_token"] == "refreshed-access-token"
+
+
+@pytest.mark.parametrize(
+    "bad_token",
+    [
+        pytest.param({"access_token": "", "expires_at": 9999999999}, id="empty_access"),
+        pytest.param({"expires_at": 9999999999}, id="missing_access"),
+        pytest.param({"access_token": "new-token", "expires_at": None}, id="no_expiry"),
+        pytest.param({"access_token": "new-token"}, id="missing_expiry"),
+    ],
+)
+@pytest.mark.usefixtures("setup_credentials", "mock_lyric_thermostats")
+async def test_force_refresh_token_rejects_incomplete_token(
+    hass: HomeAssistant,
+    mock_config_entry: MockConfigEntry,
+    bad_token: dict[str, Any],
+) -> None:
+    """An incomplete token from refresh should raise and keep the stored token."""
+    await setup_integration(hass, mock_config_entry)
+    oauth_session = mock_config_entry.runtime_data.oauth_session
+    original_token = dict(mock_config_entry.data["token"])
+
+    with (
+        patch.object(
+            oauth_session.implementation,
+            "async_refresh_token",
+            return_value=bad_token,
+        ),
+        pytest.raises(OAuth2TokenRequestConnectionError),
+    ):
+        await oauth_session.force_refresh_token()
+
+    assert mock_config_entry.data["token"] == original_token
 
 
 @pytest.mark.parametrize(

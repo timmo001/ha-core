@@ -7,6 +7,10 @@ from aiolyric import Lyric
 from aiolyric.client import LyricClient
 
 from homeassistant.components.application_credentials import AuthImplementation
+from homeassistant.exceptions import (
+    ConfigEntryAuthFailed,
+    OAuth2TokenRequestConnectionError,
+)
 from homeassistant.helpers import config_entry_oauth2_flow
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -16,11 +20,28 @@ class OAuth2SessionLyric(config_entry_oauth2_flow.OAuth2Session):
 
     async def force_refresh_token(self) -> None:
         """Force a token refresh."""
-        new_token = await self.implementation.async_refresh_token(self.token)
+        current_token = self.token
+        async with self._token_lock:
+            if self.token is not current_token:
+                return
 
-        self.hass.config_entries.async_update_entry(
-            self.config_entry, data={**self.config_entry.data, "token": new_token}
-        )
+            try:
+                new_token = await self.implementation.async_refresh_token(self.token)
+            except ConfigEntryAuthFailed:
+                self.config_entry.async_start_reauth_if_available(self.hass)
+                raise
+
+            if any(
+                new_token.get(field) in (None, "")
+                for field in ("access_token", "expires_at")
+            ):
+                raise OAuth2TokenRequestConnectionError(
+                    domain=self.implementation.service_domain
+                )
+
+            self.hass.config_entries.async_update_entry(
+                self.config_entry, data={**self.config_entry.data, "token": new_token}
+            )
 
 
 class ConfigEntryLyricClient(LyricClient):
